@@ -7,7 +7,7 @@ A MATLAB framework for building an erthquake rupture forecast model taking into 
 
 ## 1. Installation and overview
 
-Install **MATLAB R2025b** and run `NEXTQUAKE.m`. A graphical user interface (GUI) will open, allowing you to specify the parameters required to construct an earthquake rupture forecast (ERF) model. The GUI relies on Java Swing and therefore cannot be run on an HPC system.
+Install **MATLAB R2025b** (or recent version, including the Curve Fitting Toolbox and the Statistics and Machine Learning Toolbox) and run `NEXTQUAKE.m`. A graphical user interface (GUI) will open, allowing you to specify the parameters required to construct an earthquake rupture forecast (ERF) model. The GUI relies on Java Swing and therefore cannot be run on an HPC system.
 NEXTQUAKE first generates a catalogue of plausible earthquake ruptures for the study area. It then estimates time-independent (Poissonian) and time-dependent (Brownian Passage Time, BPT) rupture rates by inverting the specified constraints using a simulated annealing (SA) algorithm. Finally, it automatically saves figures and a log file containing information about the run. Optionally, it can also generate input files for subsequent probabilistic seismic hazard analysis (PSHA) using OpenQuake.
 
 The workflow is organized into three main stages:
