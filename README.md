@@ -98,6 +98,10 @@ Defines the maximum magnitude allowed in the rupture catalogue. For example, set
 Specifies the name of the generated rupture catalogue.
 Generating the rupture catalogue can be computationally demanding. Once the catalogue has been generated and saved, it can be reused in subsequent runs without repeating the catalogue-generation stage. To do this, enter the existing catalogue filename in the **Pre-processed Rupture Catalog** field, allowing the inversion to be rerun using the previously generated catalogue.
 
+**Other parameters**
+
+The shear modulus is fixed at 30 GPa. It is possible to change it in the getModelParameters.m function at line 158: params.mu = 3e10; % Shear Modulus in Pascal (Nm^-2)
+
 ## 3. Inversion data and constraints
 
 ### 3.1. Geological slip-rate constraint
