@@ -1,10 +1,11 @@
-function complexRuptureStats = analyzeComplexMultiFaultClusters(faultResults, subsectionData, invData, bestRates)
+function complexRuptureStats = analyzeComplexMultiFaultClusters(faultResults, subsectionData, invData, bestRates, params)
 % analyzeComplexMultiFaultClusters - Identifies and ranks unique clusters 
 % of 3 or more parent faults breaking together in a single seismic event,
 % and visualizes the distribution of faults involved per multi-fault rupture.
 
     numFaults = length(faultResults);
-    activeRupIdx = find(bestRates.mean > 0);
+    thr = params.rateThr;
+    activeRupIdx = find(bestRates.mean > thr);
     faultNames = {faultResults.Name};
     
     % Map Subsection Global ID -> Parent Fault ID
