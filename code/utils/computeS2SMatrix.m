@@ -16,7 +16,6 @@ function A_S2S = computeS2SMatrix(faultResults, Global_Subsections_Data, params)
 % Differences with the previous version (v.1.1.1):
 %   * the gap is the true EDGE-to-EDGE distance (was the minimum of the 4
 %     corner-to-corner distances, which misses T-junctions and overlaps).
-%     Legacy behaviour:  params.s2sLegacyCornerDistance = true
 %   * the gap is horizontal (depth ignored), as before. 3D gap:  params.s2sUse3D = true
 %   * the closest columns are found with the same top-edge distance, not with centroids.
 
