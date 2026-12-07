@@ -1,59 +1,54 @@
 function [coordsUTM, coordsWGS, utmZone] = prepareCoordinates(faultName, system)
-% PREPARECOORDINATES  Load Lon/Lat txt and convert to UTM.
-%   [utmXY,wgs,zone] = prepareCoordinates(faultName) reads the file
-%   'MainFaults_coords/<faultName>.txt' assumed to contain two numeric
-%   columns [lon  lat] in degrees (WGS-84). It returns:
-%      coordsUTM – [N×2] Easting, Northing (m)
-%      coordsWGS – [N×2] [lat lon] (deg)
-%      utmZone   – char, e.g. '33 T'
+% PREPARECOORDINATES - Loads the [lon lat] trace of a fault (WGS84, degrees).
 %
-%   The function warns and returns empty arrays if the file is missing.
+%   [~, coordsWGS, ~] = prepareCoordinates(faultName, 'WGS84')
+%   reads 'MainFaults_coords/<faultName>.txt' (two numeric columns: lon lat).
 %
-%   Limitations:
-%     • Assumes the whole fault lies in a single UTM zone;
-%     • Not valid poleward of 84° N / 80° S (UTM not defined);
-%     • Input file must be numeric Lon Lat without header.
-    
+%   coordsWGS : [N x 2] = [lon lat] in degrees, lon wrapped to [-180, 180)
+%               (0..360 input is accepted).
+%   coordsUTM : always [] (UTM is no longer used anywhere: the model works with
+%               geographic coordinates and a global projection, see geoLL2XY).
+%   utmZone   : always ''. Both outputs are kept only so old calls still run.
+%
+% Returns empty arrays (with a warning) if the file is missing or invalid;
+% processFaultDatabase turns that into an explicit error.
+
+    coordsUTM = [];  coordsWGS = [];  utmZone = '';
+
+    if nargin >= 2 && ~isempty(system) && ~strcmpi(system, 'WGS84')
+        error('prepareCoordinates: only WGS84 lon/lat input is supported (got "%s").', system);
+    end
+
     fullPath = fullfile('MainFaults_coords', [faultName, '.txt']);
-    
     if ~isfile(fullPath)
         warning('Coordinates file missing for %s: %s', faultName, fullPath);
-        coordsUTM = []; coordsWGS = []; utmZone = ''; 
         return;
     end
-    
-    % Load raw data (Expected: Longitude, Latitude)
-    data = load(fullPath); 
-    
-    % Even if 'system' is now always WGS84, we keep the logic to 
-    % perform the conversion to UTM which is essential for geometry
-    if strcmpi(system, 'WGS84')
-        coordsWGS = data;
-        
-        % CONVERSION: Grids to Meters
-        % deg2utm returns Easting, Northing, and the UTM Zone (e.g., '33 T')
-        [E, N, utmZoneRaw] = deg2utm(coordsWGS(:,2), coordsWGS(:,1));
-        coordsUTM = [E, N];
-        
-        % Check if utmZoneRaw is a matrix (multiple identical rows)
-        % and force it to a single row string
-        if size(utmZoneRaw, 1) > 1
-            utmZone = utmZoneRaw(1, :);
-        else
-            utmZone = utmZoneRaw;
-        end
-        
-    else
-        % Fallback case (if you ever decide to use UTM files directly)
-        coordsUTM = data;
-        coordsWGS = data; % This would need a utm2deg conversion to be accurate
-        utmZone = ' 33T'; % Default placeholder
+
+    % numeric file; if it carries a header line, readmatrix skips it
+    try
+        data = load(fullPath);
+    catch
+        data = readmatrix(fullPath);
     end
-    
-    % Ensure utmZone is always 4 characters long for utm2deg compatibility
-    utmZone = char(utmZone);
-    utmZone = strtrim(utmZone);
-    if length(utmZone) == 3
-        utmZone = [' ' utmZone];
+
+    if size(data, 2) < 2
+        warning('File %s has fewer than two numeric columns (lon lat).', fullPath);
+        return;
     end
+    data = data(:, 1:2);                                   % extra columns are ignored
+    data = data(all(isfinite(data), 2), :);                % NaN/Inf rows removed
+
+    if size(data, 1) < 2 || all(all(abs(diff(data)) < 1e-9))
+        warning('Fault "%s": fewer than two valid/distinct vertices.', faultName);
+        return;
+    end
+
+    % lon accepted in [-180, 360] (both conventions), lat in [-90, 90]
+    if any(data(:,1) < -180 | data(:,1) > 360 | abs(data(:,2)) > 90)
+        warning('Coordinates outside valid lon/lat range in file %s (columns must be: lon lat).', fullPath);
+        return;
+    end
+
+    coordsWGS = [geoWrapLon(data(:,1)), data(:,2)];
 end
