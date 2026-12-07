@@ -1,139 +1,202 @@
 function All_Final_Ruptures = generateMultiFaultRuptures(All_Elementary_Ruptures, Global_Subsections_Data, A_S2S, params)
-% Recursively generates complex multi-fault ruptures.
-% Uses a Core-Tapering expansion approach restricted by structural connectivity
-% and down-dip alignment constraints. 
+% GENERATEMULTIFAULTRUPTURES - Multi-fault ruptures by Core-Tapering expansion (same rules as before):
+%   * start from every elementary rupture of every fault;
+%   * hop to a neighbour fault only if the current rupture contains a source subsection of the bridge;
+%   * OPTION A (terminal): any elementary rupture of the neighbour that contains a target subsection and
+%     whose dip range overlaps the dip range of the current fault -> emitted;
+%   * OPTION B (internal): the largest elementary rupture of the neighbour ("link") if it contains a target
+%     subsection -> recursion from there;
+%   * Mw pruning with params.maxMw; every fault is visited at most once per path.
+%
+% What changed (output identical to the previous version):
+%   * everything that depends only on (fault, neighbour) is pre-computed once: which elementary ruptures
+%     contain a bridge source / target subsection, dip ranges, link rupture;
+%   * the recursion works on plain numeric vectors (no tables, no ismember/intersect/unique per call);
+%   * Mw = a + b*log10(Area) with coefficients from areaMwCoefficients;
+%   * results are stored with capacity doubling instead of being passed by value through the recursion;
+%   * the final Global_IDs are rebuilt from the elementary ruptures only for the unique ruptures;
+%   * dedup by the sorted elementary IDs on a padded matrix (no string keys).
+% Optional: params.maxMultiRuptures (default Inf) stops the search when that many raw ruptures exist.
 
-faultIDs = sort(unique(Global_Subsections_Data.Fault_ID));
-numFaults = max(faultIDs);
+    G = Global_Subsections_Data;
+    E = All_Elementary_Ruptures;
+    faultIDs = sort(unique(G.Fault_ID));
+    nF = numel(faultIDs);
+    assert(isequal(faultIDs(:), (1:nF)'), 'Fault_ID must be 1..nFaults (it is used as an index).');
 
-% --- 1. PRE-COMPUTE F2F CONNECTIVITY ---
-F2F_Conn = cell(numFaults, numFaults);
-for i = 1:numel(faultIDs)
-    for j = i+1:numel(faultIDs)
-        fA = faultIDs(i); fB = faultIDs(j);
-        idxA = find(Global_Subsections_Data.Fault_ID == fA);
-        idxB = find(Global_Subsections_Data.Fault_ID == fB);
-        [subA, subB] = find(A_S2S(idxA, idxB));
-        if ~isempty(subA)
-            F2F_Conn{fA, fB} = [idxA(subA), idxB(subB)];
-            F2F_Conn{fB, fA} = [idxB(subB), idxA(subA)];
-        end
+    [aMw, bMw] = areaMwCoefficients(params.faultMechanism);
+    maxMw = params.maxMw;
+    maxRaw = Inf;
+    if isfield(params, 'maxMultiRuptures') && ~isempty(params.maxMultiRuptures)
+        maxRaw = params.maxMultiRuptures;
     end
-end
 
-% --- 2. PRE-COMPUTE FULL-DIP RUPTURES ---
-FullDipRuptures = cell(numFaults, 1);
-for f = 1:numel(faultIDs)
-    fid = faultIDs(f);
-    R_f = All_Elementary_Ruptures(All_Elementary_Ruptures.Fault_ID == fid, :);
-    [~, maxIdx] = max(R_f.Area); 
-    FullDipRuptures{fid} = R_f(maxIdx, :);
-end
-
-% --- 3. RECURSIVE SEARCH WITH INTEGRATED FILTERS ---
-max_est = 2000000;
-multi_results = cell(max_est, 5);
-rupt_count = 0;
-
-fprintf('🚀 Starting Optimized Core-Tapering Expansion...\n');
-
-for f = 1:numel(faultIDs)
-    if mod(f, 5) == 0 || f == 1
-        fprintf('   ...processing fault %d of %d (Current count: %d)\n', f, numel(faultIDs), rupt_count);
+    % ---- per-fault vectors of the elementary ruptures ----
+    eID = cell(nF, 1); eArea = cell(nF, 1);
+    eS1 = cell(nF, 1); eS2 = cell(nF, 1); eD1 = cell(nF, 1); eD2 = cell(nF, 1);
+    fullIdx = zeros(nF, 1);
+    for f = 1:nF
+        k = find(E.Fault_ID == f);
+        eID{f} = E.Rupture_ID(k);   eArea{f} = E.Area(k);
+        eS1{f} = E.S1(k); eS2{f} = E.S2(k); eD1{f} = E.D1(k); eD2{f} = E.D2(k);
+        if ~isempty(k), [~, fullIdx(f)] = max(eArea{f}); end   % first maximum, like max()
     end
-    start_fid = faultIDs(f);
-    R_start = All_Elementary_Ruptures(All_Elementary_Ruptures.Fault_ID == start_fid, :);
-    
-    for r = 1:height(R_start)
-        [multi_results, rupt_count] = expandCoreRecursive(...
-            start_fid, start_fid, R_start.Global_IDs{r}, R_start.Area(r), R_start.Rupture_ID(r), ...
-            F2F_Conn, All_Elementary_Ruptures, FullDipRuptures, params, Global_Subsections_Data, ...
-            multi_results, rupt_count);
-    end
-end
 
-% --- 4. FINALIZE & UNIQUE ---
-if rupt_count > 0
-    Raw_Table = cell2table(multi_results(1:rupt_count, :), ...
-        'VariableNames', {'Rupture_ID', 'Elementary_IDs', 'Area', 'Mw', 'Global_IDs'});
-    
-   % Ensure Elementary_IDs is a cell array (even for cases with only 2 faults connected)
-if ~iscell(Raw_Table.Elementary_IDs)
-    e_ids = num2cell(Raw_Table.Elementary_IDs, 2);
-else
-    e_ids = Raw_Table.Elementary_IDs;
-end
+    % ---- subsection -> (strike, dip) lookup ----
+    S_of = zeros(max(G.Global_ID), 1);  D_of = S_of;
+    S_of(G.Global_ID) = G.S_idx;
+    D_of(G.Global_ID) = G.D_idx;
 
-% Sort IDs internally to prepare for unique pairing checks
-sorted_EIDs = cellfun(@(x) sort(x), e_ids, 'UniformOutput', false);
-    unique_keys = string(cellfun(@(x) strjoin(string(x), ','), sorted_EIDs, 'UniformOutput', false));
-    [~, uIdx] = unique(unique_keys, 'stable');
-    
-    All_Final_Ruptures = Raw_Table(uIdx, :);
-    All_Final_Ruptures.Rupture_ID = (1:height(All_Final_Ruptures))';
-    
-    fprintf('✅ Done. Generated %d unique ruptures (Mw filtered, Dip-aligned).\n', height(All_Final_Ruptures));
-else
-    All_Final_Ruptures = table();
-    fprintf('⚠️ No ruptures generated.\n');
-end
-end
+    % ---- 1. F2F connectivity grouped by (fault a, fault b) ----
+    B = (A_S2S ~= 0);
+    B = B | B.';
+    [ia, ib] = find(B);
+    fa = G.Fault_ID(ia);  fb = G.Fault_ID(ib);
+    diff = fa ~= fb;
+    ia = ia(diff); ib = ib(diff); fa = fa(diff); fb = fb(diff);
 
-%% ================== OPTIMIZED RECURSIVE FUNCTION ==================
-function [list, count] = expandCoreRecursive(last_fid, path_fids, gIDs, area, eIDs, ...
-    F2F, All_Elem, FullDip, params, GSD, list, count)
+    srcHit  = cell(nF, nF);      % logical per elementary rupture of a: contains a bridge source
+    cand    = cell(nF, nF);      % indices of elementary ruptures of b that contain a bridge target
+    fullOK  = false(nF, nF);     % link rupture of b contains a bridge target
+    nbr     = cell(nF, 1);
+    hasPair = false(nF, nF);
 
-% PRUNING Mw: If the candidate exceeds maxMw, terminate further branch exploration.
-current_mw = seismicScalingEngine(area, 'Area2Mw', params.faultMechanism);
-if current_mw > params.maxMw, return; end
-
-neighbors = find(~cellfun(@isempty, F2F(last_fid, :)));
-neighbors = setdiff(neighbors, path_fids);
- 
-% Pre-extract current Dip levels for downward alignment filtering
-current_fault_gIDs = gIDs(ismember(gIDs, find(GSD.Fault_ID == last_fid)));
-dips_current = unique(GSD.D_idx(ismember(GSD.Global_ID, current_fault_gIDs)));
-
-for n = 1:numel(neighbors)
-    neighbor_fid = neighbors(n);
-    bridge_data = F2F{last_fid, neighbor_fid};
-    
-    if isempty(intersect(gIDs, bridge_data(:,1))), continue; end
-    
-    % OPTION A: TERMINAL (Tapered)
-    R_neighbor = All_Elem(All_Elem.Fault_ID == neighbor_fid, :);
-    for rn = 1:height(R_neighbor)
-        if any(ismember(R_neighbor.Global_IDs{rn}, bridge_data(:,2)))
-            
-            % Check Dip Alignment
-            dips_neighbor = unique(GSD.D_idx(ismember(GSD.Global_ID, R_neighbor.Global_IDs{rn})));
-            
-            if ~isempty(intersect(dips_current, dips_neighbor))
-                new_area = area + R_neighbor.Area(rn);
-                new_mw = seismicScalingEngine(new_area, 'Area2Mw', params.faultMechanism);
-                
-                if new_mw <= params.maxMw
-                    count = count + 1;
-                    if count > size(list,1), list = [list; cell(50000, 5)]; end
-                    
-                    new_eIDs = [eIDs, R_neighbor.Rupture_ID(rn)];
-                    new_gIDs = unique([gIDs; R_neighbor.Global_IDs{rn}]);
-                    list(count, :) = {count, new_eIDs, new_area, new_mw, new_gIDs};
-                end
+    if ~isempty(ia)
+        key = fa + (fb - 1) * nF;
+        [uk, ~, ic] = unique(key);
+        grp = accumarray(ic, (1:numel(key))', [], @(v) {v});
+        for q = 1:numel(uk)
+            sel = grp{q};
+            a = fa(sel(1));  b = fb(sel(1));
+            hasPair(a, b) = true;
+            if isempty(eID{a}), srcHit{a, b} = false(0, 1); else, srcHit{a, b} = rectHit(a, ia(sel)); end
+            if isempty(eID{b})
+                cand{a, b} = zeros(0, 1);
+            else
+                hb = rectHit(b, ib(sel));
+                cand{a, b} = find(hb);
+                fullOK(a, b) = hb(fullIdx(b));
             end
         end
     end
-    
-    % OPTION B: INTERNAL (Full-Dip)
-    R_full = FullDip{neighbor_fid};
-    if any(ismember(R_full.Global_IDs{1}, bridge_data(:,2)))
-        new_area_full = area + R_full.Area(1);
-        new_eIDs_full = [eIDs, R_full.Rupture_ID(1)];
-        new_gIDs_full = unique([gIDs; R_full.Global_IDs{1}]);
-        
-        [list, count] = expandCoreRecursive(...
-            neighbor_fid, [path_fids, neighbor_fid], new_gIDs_full, new_area_full, ...
-            new_eIDs_full, F2F, All_Elem, FullDip, params, GSD, list, count);
+    for a = 1:nF, nbr{a} = find(hasPair(a, :)); end
+
+    % ---- link report ----
+    nTrue = 0; partial = [];
+    for f = 1:nF
+        if fullIdx(f) == 0, continue; end
+        rowsF = G.Fault_ID == f;
+        if eD1{f}(fullIdx(f)) == min(G.D_idx(rowsF)) && eD2{f}(fullIdx(f)) == max(G.D_idx(rowsF))
+            nTrue = nTrue + 1;
+        else
+            partial(end+1) = f; %#ok<AGROW>
+        end
     end
-end
+    fprintf('🔗 Multi-fault links: %d true full-dip, %d partial in dip (AR=%g).\n', nTrue, numel(partial), params.maxAspectRatio);
+    for k = 1:numel(partial)
+        fname = G.FaultName{find(G.Fault_ID == partial(k), 1)};
+        fprintf('     - Fault_ID %d (%s): link = largest surviving rupture, NOT full-dip.\n', partial(k), char(string(fname)));
+    end
+
+    % ---- 2. search ----
+    cap  = 100000;
+    outE = cell(cap, 1);
+    outA = zeros(cap, 1);
+    nOut = 0;
+    stopFlag = false;
+
+    fprintf('🚀 Starting Optimized Core-Tapering Expansion...\n');
+    for f = 1:nF
+        if mod(f, 5) == 0 || f == 1
+            fprintf('   ...processing fault %d of %d (Current count: %d)\n', f, nF, nOut);
+        end
+        for r = 1:numel(eID{f})
+            expand(f, r, eArea{f}(r), eID{f}(r), f);
+            if stopFlag, break; end
+        end
+        if stopFlag
+            warning('generateMultiFaultRuptures: stopped at params.maxMultiRuptures = %g raw ruptures.', maxRaw);
+            break;
+        end
+    end
+
+    % ---- 3. finalise & unique ----
+    if nOut == 0
+        All_Final_Ruptures = table();
+        fprintf('⚠️ No ruptures generated.\n');
+        return;
+    end
+    Ecell = outE(1:nOut);
+    lens = cellfun(@numel, Ecell);
+    M = zeros(nOut, max(lens));
+    for L = unique(lens(:))'
+        rr = find(lens == L);
+        M(rr, 1:L) = sort(vertcat(Ecell{rr}), 2);
+    end
+    [~, u] = unique(M, 'rows', 'stable');
+    nU = numel(u);
+
+    rowOf = zeros(max(E.Rupture_ID), 1);
+    rowOf(E.Rupture_ID) = (1:height(E))';
+    elemG = E.Global_IDs;
+    GL = cell(nU, 1);
+    for k = 1:nU
+        parts = elemG(rowOf(Ecell{u(k)}));
+        GL{k} = sort(vertcat(parts{:}));     % fault subsections are disjoint -> no unique() needed
+    end
+    Area = outA(u);
+    All_Final_Ruptures = table((1:nU)', Ecell(u), Area, aMw + bMw * log10(Area), GL, ...
+        'VariableNames', {'Rupture_ID', 'Elementary_IDs', 'Area', 'Mw', 'Global_IDs'});
+    fprintf('✅ Done. Generated %d unique ruptures (Mw filtered, Dip-aligned).\n', nU);
+
+    % =================== nested helpers (share the workspace above) ===================
+    function h = rectHit(qf, subs)
+        % elementary ruptures of fault qf that contain at least one of the subsections 'subs'
+        qs = S_of(subs);  qd = D_of(subs);
+        qu = unique([qs(:), qd(:)], 'rows');
+        h = false(numel(eID{qf}), 1);
+        for qk = 1:size(qu, 1)
+            h = h | (eS1{qf} <= qu(qk,1) & qu(qk,1) <= eS2{qf} & eD1{qf} <= qu(qk,2) & qu(qk,2) <= eD2{qf});
+        end
+    end
+
+    function expand(qa, qra, qarea, qe, qpath)
+        % qa: current (last) fault; qra: its rupture index; locals are prefixed q (shared workspace!)
+        if stopFlag, return; end
+        if aMw + bMw * log10(qarea) > maxMw, return; end
+        qnb = nbr{qa};
+        for qi = 1:numel(qnb)
+            qb = qnb(qi);
+            if any(qpath == qb), continue; end
+            if ~srcHit{qa, qb}(qra), continue; end
+
+            % OPTION A: terminal
+            qc = cand{qa, qb};
+            if ~isempty(qc)
+                qc = qc(max(eD1{qb}(qc), eD1{qa}(qra)) <= min(eD2{qb}(qc), eD2{qa}(qra)));
+                if ~isempty(qc)
+                    qA2 = qarea + eArea{qb}(qc);
+                    qk = (aMw + bMw * log10(qA2)) <= maxMw;
+                    qc = qc(qk);  qA2 = qA2(qk);
+                    for qj = 1:numel(qc)
+                        nOut = nOut + 1;
+                        if nOut > numel(outA)
+                            outA(2 * numel(outA), 1) = 0;
+                            outE{2 * numel(outE)} = [];
+                        end
+                        outE{nOut} = [qe, eID{qb}(qc(qj))];
+                        outA(nOut) = qA2(qj);
+                    end
+                    if nOut >= maxRaw, stopFlag = true; return; end
+                end
+            end
+
+            % OPTION B: internal (link rupture)
+            if fullOK(qa, qb)
+                qf = fullIdx(qb);
+                expand(qb, qf, qarea + eArea{qb}(qf), [qe, eID{qb}(qf)], [qpath, qb]);
+                if stopFlag, return; end
+            end
+        end
+    end
 end
