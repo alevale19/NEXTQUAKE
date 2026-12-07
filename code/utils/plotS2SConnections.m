@@ -1,79 +1,63 @@
 function plotS2SConnections(faultResults, Global_Subsections_Data, A_S2S)
-% PLOTS2SCONNECTIONS - Visualizes Subsection-to-Subsection (S2S) propagation bridges.
-%
-% This plot helps validate the connectivity matrix (A_S2S). It shows
-% nodes (centroids) connected by lines wherever a rupture jump is possible.
+% PLOTS2SCONNECTIONS - S2S propagation bridges in native Longitude / Latitude, using the mean of the
+% 4 corners of each subsection. Connections across the antimeridian are drawn as short segments
+% (longitudes unwrapped around the model origin), and all segments are drawn with ONE plot call.
 
-    fprintf('📊 Plotting S2S connections...\n');
-
+    fprintf('Plotting S2S connections in Lon/Lat using subsection corners...\n');
     if isempty(Global_Subsections_Data) || isempty(A_S2S)
         warning('Missing data or S2S matrix. Cannot plot.');
         return;
     end
 
+    mo   = geoGetModelOrigin(faultResults, Global_Subsections_Data);
+    lat0 = mo(1);
+    UL   = @(lon) geoUnwrapLon(lon, mo(2));
+    G    = Global_Subsections_Data;
+
     figure('Name', 'S2S Propagation Bridges', 'Color', 'w');
-%     set(gca, 'Color', [0.1 0.1 0.1]); % Sfondo grigio scuro/nero
-% set(gcf, 'Color', [0.1 0.1 0.1]);
-% grid off;
-    hold on; grid on; axis equal;
+    ax = axes;  hold(ax, 'on');
 
-    % --- Step 1: Prepare Colors ---
-    % Group subsections by Fault_ID to assign a distinct color per fault
-    faultIDs = Global_Subsections_Data.Fault_ID;
+    subLon = mean(UL([G.Lon1, G.Lon2, G.Lon3, G.Lon4]), 2);
+    subLat = mean([G.Lat1, G.Lat2, G.Lat3, G.Lat4], 2);
+
+    faultIDs   = G.Fault_ID;
     uniqueFIDs = unique(faultIDs);
-    nFaults = length(uniqueFIDs);
-    cmap = colorcube(nFaults); % Uses colorcube for very distinct colors
+    nFaults    = numel(uniqueFIDs);
+    cmap       = colorcube(max(nFaults, 2));
 
-    % --- Step 2: Plot S2S Connections (Black lines) ---
-    % Find all pairs (i, j) where A_S2S is 1
-    [rows, cols] = find(A_S2S);
-    
-    % Get Centroids (X, Y)
-    subX = Global_Subsections_Data.X_km;
-    subY = Global_Subsections_Data.Y_km;
-
-    % Iterate over connections (only need the upper triangle to avoid duplicates)
-    for k = 1:length(rows)
-        i = rows(k);
-        j = cols(k);
-        
-        if i < j % Plot each connection once
-            % Draw a black line connecting centroid i to centroid j
-            plot([subX(i), subX(j)], [subY(i), subY(j)], 'k-', ...
-                'LineWidth', 1.2, 'HandleVisibility', 'off');
-        end
+    % --- connections (each pair once) as a single NaN-separated polyline ---
+    [rows, cols] = find(triu(A_S2S, 1));
+    if ~isempty(rows)
+        X = [subLon(rows)'; subLon(cols)'; nan(1, numel(rows))];
+        Y = [subLat(rows)'; subLat(cols)'; nan(1, numel(rows))];
+        plot(ax, X(:), Y(:), 'k-', 'LineWidth', 1.2, 'HandleVisibility', 'off');
     end
 
-    % --- Step 3: Plot Nodes (Centroids) on top ---
-    % We plot nodes *after* lines to make them appear on top
-    node_handles = [];
-    fault_names = {};
+    % --- nodes and fault labels on top ---
+    hasFaultNames = ~isempty(faultResults) && isstruct(faultResults) && isfield(faultResults, 'Name');
 
-    for f = 1:nFaults
-        fid = uniqueFIDs(f);
+    for k = 1:nFaults
+        fid = uniqueFIDs(k);
         idx = find(faultIDs == fid);
-        
         if isempty(idx), continue; end
-        
-        % Plot nodes (centroids)
-        h = plot(subX(idx), subY(idx), 'o', 'MarkerFaceColor', cmap(f,:), ...
-            'MarkerEdgeColor', 'k', 'MarkerSize', 5);
-        
-        % Collect handles for legend (limit to a reasonable number)
-        if f <= 100 
-            node_handles(end+1) = h;
-            fault_names{end+1} = faultResults(fid).Name;
+
+        plot(ax, subLon(idx), subLat(idx), 'o', 'MarkerFaceColor', cmap(k, :), ...
+             'MarkerEdgeColor', 'k', 'MarkerSize', 5, 'HandleVisibility', 'off');
+
+        if hasFaultNames && isscalar(fid) && fid >= 1 && fid <= numel(faultResults) && ...
+                fid == floor(fid) && ~isempty(faultResults(fid).Name)
+            fName = faultResults(fid).Name;
+        else
+            fName = sprintf('Fault %d', fid);
         end
+
+        text(ax, mean(subLon(idx)), mean(subLat(idx)), [' ' fName], ...
+             'FontSize', 7.5, 'FontWeight', 'bold', 'Interpreter', 'none', ...
+             'HorizontalAlignment', 'left', 'VerticalAlignment', 'middle');
     end
 
-    % --- Step 4: Formatting ---
-    xlabel('Easting (UTM km)');
-    ylabel('Northing (UTM km)');
-    title('S2S nearest-only propagation bridges (Only distinct faults)');
-    
-    if ~isempty(node_handles)
-        legend(node_handles, fault_names, 'Location', 'northeastoutside', 'Interpreter', 'none');
-    end
-    
-    hold off;
+    xlabel(ax, 'Longitude (°)');  ylabel(ax, 'Latitude (°)');
+    title(ax, 'S2S propagation bridges');
+    geoSetMapAxes(ax, lat0);
+    hold(ax, 'off');
 end
