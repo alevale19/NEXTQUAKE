@@ -1,297 +1,307 @@
-function plotInversionAnalysisMaps(outputs, faultResults, subsectionData, invData, bestRates, params)
-% PLOTINVERSIONANALYSISMAPS - Advanced spatial hazard visualizations optimized for 3D meshes:
-% 1. Geological Target Mean Slip Rates
-% 2. Mean Return Periods (Parent Fault Level)
-% 3. Poisson Probabilities (Parent Fault Level)
-% 4. BPT Time-Dependent Probabilities (Parent Fault Level)
-% 5. Probability Gain Map (3D Subsection Patch Level)
-% 6. Participation Rate Map (3D Subsection Patch Level in Log10 Scale)
+function plotInversionAnalysisMaps(outputs, faultResults, subsectionData, invData, bestRates, params, targets)
+% PLOTINVERSIONANALYSISMAPS - Spatial hazard visualisations in LONGITUDE / LATITUDE.
+%  1. Geological target mean slip rates         (fault traces)
+%  2. Mean return periods                        (fault traces)
+%  3. Poisson probabilities                      (fault traces)
+%  4. BPT time-dependent probabilities           (fault traces)
+%  5. Probability gain                           (subsection patches)
+%  6. Participation rate and ensemble CoV        (subsection patches)
+%  7. Subsection probabilities, Poisson vs BPT   (subsection patches, log10)
+%
+% GLOBAL: all axes are geographic degrees. Faults crossing the antimeridian are drawn
+% continuously (geoUnwrapLon around the model origin) and the longitude ticks are wrapped
+% back to [-180, 180]. The aspect ratio is corrected for latitude (geoSetMapAxes).
+% Subsection polygons come from subsectionData (Lon1..4, Lat1..4): no GlobalSubIndices needed.
 
-    % --- Extract Parameters from Struct or Set Defaults ---
-    if nargin < 6, params = struct(); end
-    if isfield(params, 'forTwind'), forecastWindow = params.forTwind; else, forecastWindow = 30; end
-    if isfield(params, 'forecastMw'), Mw_limit = params.forecastMw; else, Mw_limit = 6; end 
-   
-    numFaults = length(faultResults);
+    if nargin < 7, params = struct(); end
+    if isfield(params, 'forTwind'),   forecastWindow = params.forTwind;   else, forecastWindow = 30; end
+    if isfield(params, 'forecastMw'), Mw_limit       = params.forecastMw; else, Mw_limit = 6;       end
+
+    numFaults      = numel(faultResults);
     numSubsections = height(subsectionData);
-    
-    % --- Extract Pre-Calculated Values from the Unified Output Engine ---
+
+    % ---- geographic frame -------------------------------------------------
+    if isfield(faultResults, 'modelOrigin') && ~isempty(faultResults(1).modelOrigin)
+        mo = faultResults(1).modelOrigin;
+    else
+        allLL = vertcat(faultResults.coordsWGS);                  % [lon lat]
+        mo = geoOrigin(allLL(:,2), allLL(:,1));
+    end
+    lat0 = mo(1);  lon0 = mo(2);
+    UL = @(lon) geoUnwrapLon(lon, lon0);
+
+    % subsection polygons, 4 x N (corner order 1-2-3-4 is the polygon order)
+    PX = UL([subsectionData.Lon1, subsectionData.Lon2, subsectionData.Lon3, subsectionData.Lon4]');
+    PY = [subsectionData.Lat1, subsectionData.Lat2, subsectionData.Lat3, subsectionData.Lat4]';
+
+    % ---- pre-computed values from the output engine -----------------------
     faultParticipationRate = outputs.Faults.ParticipationRate;
     faultPoissonProb       = outputs.Faults.PoissonProb;
     faultBPTProb           = outputs.Faults.BPT_TimeDependentProb;
-    
     subPoissonProb         = outputs.Subsections.PoissonProb;
     subBPTProb             = outputs.Subsections.BPT_TimeDependentProb;
-    subParticipationRate   = outputs.Subsections.ParticipationRate;
     subGain                = outputs.Subsections.Gain;
     
-    % --- Calculate Parent Fault Mean Return Periods ---
-    returnPeriods = 1 ./ faultParticipationRate;
-    returnPeriods(faultParticipationRate == 0) = NaN;
-    
-    fprintf('📊 Generating Spatial Analysis Maps (Mw >= %.1f, Forecast Window = %d years)...\n', Mw_limit, forecastWindow);    
-    
+    if ismember('ParticipationRate_MwLim', outputs.Subsections.Properties.VariableNames)
+        subParticipationRate = outputs.Subsections.ParticipationRate_MwLim;
+    elseif isstruct(bestRates) && isfield(bestRates, 'mean') && isfield(invData, 'Gsr') && isfield(invData, 'Mw')
+        mwMask = invData.Mw(:) >= Mw_limit;
+        subParticipationRate = ((invData.Gsr(mwMask, :) > 0)' * bestRates.mean(:))';
+        subParticipationRate = subParticipationRate(:);
+    else
+        subParticipationRate = outputs.Subsections.ParticipationRate;
+    end
+
+    parentReturnPeriod = 1 ./ faultParticipationRate;
+    parentReturnPeriod(faultParticipationRate == 0) = NaN;
+
+    fprintf('Generating Spatial Analysis Maps (Mw >= %.1f, Forecast Window = %d years)...\n', Mw_limit, forecastWindow);
+
     % =====================================================================
-    % MAP 1: GEOLOGICAL TARGET SLIP RATES (Mean)
+    % MAP 1: GEOLOGICAL TARGET SLIP RATES (per-subsection)
     % =====================================================================
     figure('Name', 'Target Slip Rates', 'Color', 'w');
-    hold on; grid on; axis equal;
-    colormap(flipud(hot));
-    
-    faultTargetMeanSR = zeros(numFaults, 1);
-    if isfield(params, 'fileSR') && exist(params.fileSR, 'file')
-        srTable = readtable(params.fileSR);
-        for i = 1:numFaults
-            fName = faultResults(i).Name;
-            idx_table = find(strcmpi(srTable.FaultName, fName), 1);
-            if ~isempty(idx_table)
-                sMin = srTable.SRmin(idx_table);
-                sMax = srTable.SRmax(idx_table); 
-                faultTargetMeanSR(i) = (sMin + sMax) / 2;
-            else
-                warning('Fault %s not found in %s.', fName, params.fileSR);
-                faultTargetMeanSR(i) = NaN;
-            end
-        end
+    ax = axes;
+    cmapSR = flipud(hot(256));
+
+    hasTargets = isstruct(targets) && isfield(targets, 'minSR') && isfield(targets, 'maxSR') && ...
+                 numel(targets.minSR) == numSubsections && numel(targets.maxSR) == numSubsections;
+
+    if hasTargets
+        % Imposta srScale = 1000 se minSR/maxSR sono in m/yr, oppure 1 se già in mm/yr
+        srScale = 1000;
+        subTargetSR = 0.5 * (targets.minSR(:) + targets.maxSR(:)) * srScale;
+        subTargetSR(~isfinite(subTargetSR) | subTargetSR < 0) = NaN;
+        [lo, hi] = safeRange(subTargetSR, 0, 1);
+        drawSubsections(ax, PX, PY, subTargetSR, cmapSR, [lo hi]);
+        title(ax, 'Target Slip Rate per Subsection (mean)');
     else
-        warning('Input SR file not found or params.fileSR missing.');
+        warning('targets with minSR and maxSR not provided for Map 1.');
+        [lo, hi] = safeRange([], 0, 1);
+        drawSubsections(ax, PX, PY, nan(numSubsections, 1), cmapSR, [lo hi]);
+        title(ax, 'Effective Target Slip Rate (Unavailable)');
     end
-    
-    validSR = faultTargetMeanSR(~isnan(faultTargetMeanSR));
-    if ~isempty(validSR)
-        minSR = min(validSR); maxSR = max(validSR);
-    else
-        minSR = 0; maxSR = 1;
-    end
-    
-    for i = 1:numFaults
-        f = faultResults(i);
-        val = faultTargetMeanSR(i);
-        if isnan(val), continue; end
-        
-        c = get_color_from_cmap(val, minSR, maxSR, flipud(hot));
-        plot(f.coordsWGS(:,1), f.coordsWGS(:,2), '-', 'LineWidth', 3, 'Color', c);
-        text(f.coordsWGS(1,1) + 0.01, f.coordsWGS(1,2), f.Name, 'FontSize', 7, 'Interpreter', 'none');
-    end
-    cb = colorbar; ylabel(cb, 'Target Mean Slip Rate [mm/yr]');
-    clim([minSR, maxSR]); 
-    xlabel('Longitude (°)'); ylabel('Latitude (°)');
-    
-% =====================================================================
-% MAP 2: RECURRENCE INTERVAL / RETURN PERIOD (Parent Fault Level)
-% =====================================================================
-figure('Name', 'Return Period', 'Color', 'w');
-hold on; grid on; axis equal; colormap(jet);
 
-validTR = returnPeriods(~isnan(returnPeriods) & returnPeriods < inf);
-minTR = min(validTR); 
-maxTR = max(validTR);
+    cb = colorbar(ax);  ylabel(cb, 'Target Mean Slip Rate [mm/yr]');
+    xlabel(ax, 'Longitude (°)');  ylabel(ax, 'Latitude (°)');
+    geoSetMapAxes(ax, lat0);
 
-for i = 1:numFaults
-    f = faultResults(i);
-    tr_val = returnPeriods(i);
-    
-    if ~isnan(tr_val) && tr_val < inf
-        % Plot line segment setting Z as the color value 
-        % so MATLAB natively synchronizes the colorbar
-        z_val = repmat(tr_val, size(f.coordsWGS(:,1)));
-        patch([f.coordsWGS(:,1); NaN], [f.coordsWGS(:,2); NaN], [z_val; NaN], ...
-              'EdgeColor', 'flat', 'LineWidth', 3, 'CData', [z_val; NaN]);
-          
-      
-        text(f.coordsWGS(1,1), f.coordsWGS(1,2), sprintf(' T_r: %.0f y', tr_val), ...
-            'FontSize', 7, 'Interpreter', 'tex');
-    else
-        plot(f.coordsWGS(:,1), f.coordsWGS(:,2), ':', 'Color', [0.7 0.7 0.7], 'LineWidth', 1.5);
-    end
-end
-
-title(sprintf('Mean Return Period (Years) for Mw \\geq %.1f', Mw_limit));
-xlabel('Longitude (°)'); 
-ylabel('Latitude (°)');
-
-% Proper management of color limits and logarithmic scale
-clim([minTR maxTR]);
-set(gca, 'ColorScale', 'log');
-
-cb = colorbar;
-ylabel(cb, 'Return Period T_r (Years)', 'Interpreter', 'tex');
-
-% =====================================================================
-% MAP 3: POISSON PROBABILITY (Parent Fault Level)
-% =====================================================================
-maxP = max(faultPoissonProb(faultParticipationRate > 0));
-if isempty(maxP) || maxP == 0, maxP = 1; end
-
-figure('Name', sprintf('Poisson Probability %dy', forecastWindow), 'Color', 'w');
-hold on; grid on; axis equal; colormap(parula);
-
-for i = 1:numFaults
-    f = faultResults(i);
-    p_val = faultPoissonProb(i);
-    
-    if faultParticipationRate(i) > 0
-        % Plot line segment setting Z as color data for automatic colorbar scaling
-        z_val = repmat(p_val, size(f.coordsWGS(:,1)));
-        patch([f.coordsWGS(:,1); NaN], [f.coordsWGS(:,2); NaN], [z_val; NaN], ...
-              'EdgeColor', 'flat', 'LineWidth', 3, 'CData', [z_val; NaN]);
-        
-        text(f.coordsWGS(1,1), f.coordsWGS(1,2), sprintf(' P_p: %.1f%%', p_val*100), ...
-            'FontSize', 7, 'Interpreter', 'tex');
-    else
-        plot(f.coordsWGS(:,1), f.coordsWGS(:,2), ':', 'Color', [0.7 0.7 0.7], 'LineWidth', 1.5);
-    end
-end
-
-title(sprintf('%d-Year Poisson Probability (Mw \\geq %.1f)', forecastWindow, Mw_limit));
-xlabel('Longitude (°)'); 
-ylabel('Latitude (°)');
-
-% Proper color scale limits
-clim([0 maxP]);
-
-cb = colorbar; 
-ylabel(cb, 'Probability');
-    
     % =====================================================================
-    % MAP 4: BPT TIME-DEPENDENT PROBABILITY (Parent Fault Level)
+    % MAP 2: RETURN PERIOD (parent fault level)
     % =====================================================================
-    maxPbpt = max(faultBPTProb(faultParticipationRate > 0));
-    if isempty(maxPbpt) || maxPbpt == 0, maxPbpt = 1; end
-    
-    figure('Name', sprintf('BPT Time-Dependent Probability %dy', forecastWindow), 'Color', 'w');
-    hold on; grid on; axis equal; colormap(spring);
-    
+    figure('Name', 'Return Period', 'Color', 'w');
+    ax = axes; hold(ax, 'on');
+    validTR = parentReturnPeriod(~isnan(parentReturnPeriod) & isfinite(parentReturnPeriod));
     for i = 1:numFaults
-        f = faultResults(i);
-        if faultParticipationRate(i) > 0
-           
-            c = get_color_from_cmap(faultBPTProb(i), 0, maxPbpt, spring);
-            plot(f.coordsWGS(:,1), f.coordsWGS(:,2), '-', 'LineWidth', 3, 'Color', c);
-            text(f.coordsWGS(1,1), f.coordsWGS(1,2), sprintf('P_{BPT}: %.1f%%', faultBPTProb(i)*100), ...
-                'FontSize', 7, 'Interpreter', 'tex');
+        f = faultResults(i);  x = UL(f.coordsWGS(:,1));  y = f.coordsWGS(:,2);
+        tr = parentReturnPeriod(i);
+        if ~isnan(tr) && isfinite(tr)
+            z = repmat(tr, size(x));
+            patch(ax, [x; NaN], [y; NaN], [z; NaN], 'FaceColor', 'none', ...
+                  'EdgeColor', 'flat', 'LineWidth', 3, 'CData', [z; NaN]);
+            text(ax, x(1), y(1), sprintf(' T_r: %.0f y', tr), 'FontSize', 7, 'Interpreter', 'tex');
         else
-            plot(f.coordsWGS(:,1), f.coordsWGS(:,2), ':', 'Color', [0.7 0.7 0.7]);
-            text(f.coordsWGS(1,1), f.coordsWGS(1,2), sprintf('P_{BPT}: 0.0%%'), ...
-                'FontSize', 7, 'Color', [0.5 0.5 0.5], 'Interpreter', 'tex');
+            plot(ax, x, y, ':', 'Color', [0.7 0.7 0.7], 'LineWidth', 1.5);
         end
     end
-    title(sprintf('BPT Time-Dependent Probability in the next %d-Year', forecastWindow));
-    clim([0 maxPbpt]);
-    cb = colorbar; ylabel(cb, 'Probability');
-    xlabel('Longitude (°)'); ylabel('Latitude (°)');
-    
+    colormap(ax, jet(256));
+    if ~isempty(validTR)
+        [lo, hi] = safeRange(validTR, 1, 10);
+        clim(ax, [lo hi]);  set(ax, 'ColorScale', 'log');
+    end
+    cb = colorbar(ax);  ylabel(cb, 'Return Period T_r (Years)', 'Interpreter', 'tex');
+    title(ax, 'Long-Term Parent-Fault Participation Return Period');
+    xlabel(ax, 'Longitude (°)');  ylabel(ax, 'Latitude (°)');
+    geoSetMapAxes(ax, lat0);
+
     % =====================================================================
-    % MAP 5: PROBABILITY GAIN (Subsection Level 3D Patch Map)
+    % MAP 3 / 4: POISSON AND BPT PROBABILITY (parent fault level, shared scale)
+    % =====================================================================
+    probStep = 0.02;
+    active = faultParticipationRate > 0;
+    commonMaxProb = max([faultPoissonProb(active); faultBPTProb(active)]);
+    if isempty(commonMaxProb) || commonMaxProb == 0, commonMaxProb = probStep; end
+    commonMaxProb = min(ceil(commonMaxProb / probStep) * probStep, 1);
+    probTicks = 0:probStep:commonMaxProb;
+    sharedCmap = parula(256);
+
+    probMap(sprintf('Poisson Probability %dy', forecastWindow), faultPoissonProb, 'P_p', ...
+            sprintf('%d-Year Poisson Probability (Mw \\geq %.1f)', forecastWindow, Mw_limit));
+    probMap(sprintf('BPT Time-Dependent Probability %dy', forecastWindow), faultBPTProb, 'P_{BPT}', ...
+            sprintf('%d-Year BPT Time-Dependent Probability (Mw \\geq %.1f)', forecastWindow, Mw_limit));
+
+    % =====================================================================
+    % MAP 5: PROBABILITY GAIN (subsection patches)
     % =====================================================================
     figure('Name', 'Subsection Probability Gain Map', 'Color', 'w');
-    hold on; grid on; axis equal; colormap(jet);
-    
-    minGain = min(subGain);
-    maxGain = max(subGain);
-    if minGain == maxGain, maxGain = minGain + 1; end
-    
-    for i = 1:numFaults
-        f = faultResults(i);
-        subIdx = f.GlobalSubIndices;
-        if isempty(subIdx) || ~isfield(f, 'lon_mesh') || ~isfield(f, 'lat_mesh'), continue; end
-        
-        for idx = 1:length(subIdx)
-            gID = subIdx(idx); 
-            s_idx = subsectionData.S_idx(gID); 
-            d_idx = subsectionData.D_idx(gID); 
-            
-            try
-                lon_coords = [f.lon_mesh(s_idx, d_idx);     f.lon_mesh(s_idx+1, d_idx); ...
-                              f.lon_mesh(s_idx+1, d_idx+1); f.lon_mesh(s_idx, d_idx+1)];
-                          
-                lat_coords = [f.lat_mesh(s_idx, d_idx);     f.lat_mesh(s_idx+1, d_idx); ...
-                              f.lat_mesh(s_idx+1, d_idx+1); f.lat_mesh(s_idx, d_idx+1)];
-                
-                c = get_color_from_cmap(subGain(gID), minGain, maxGain, jet);
-                patch(lon_coords, lat_coords, c, 'EdgeColor', 'k', 'EdgeAlpha', 0.3, 'LineWidth', 0.4);
-            catch
-                continue;
-            end
-        end
-        % text(f.coordsWGS(1,1), f.coordsWGS(1,2), f.Name, 'FontSize', 8, 'FontWeight', 'bold', 'Color', 'k', 'Interpreter', 'none');
-    end
-    title('Subsection Probability Gain Map (G = P_{BPT} / P_{Poisson})');
-    cb = colorbar; ylabel(cb, 'Probability Gain (G)');
-    xlabel('Longitude (°)'); ylabel('Latitude (°)');
-    clim([minGain maxGain]);
-    
-    % =====================================================================
-    % MAP 6: PARTICIPATION RATE (Subsection Level 3D Patch Map - LOG10 SCALE)
-    % =====================================================================
-    figure('Name', 'Subsection Participation Rate Map', 'Color', 'w');
-    hold on; grid on; axis equal; colormap(jet);
-    
-    validIdx = subParticipationRate > 0;
-    logSubParticipationRate = NaN(size(subParticipationRate));
-    logSubParticipationRate(validIdx) = log10(subParticipationRate(validIdx));
-    
-    activeLogRates = logSubParticipationRate(validIdx);
-    minLog = min(activeLogRates);
-    maxLog = max(activeLogRates);
-    
-    for i = 1:numFaults
-        f = faultResults(i);
-        subIdx = f.GlobalSubIndices;
-        if isempty(subIdx) || ~isfield(f, 'lon_mesh') || ~isfield(f, 'lat_mesh'), continue; end
-        
-        for idx = 1:length(subIdx)
-            gID = subIdx(idx); 
-            s_idx = subsectionData.S_idx(gID); 
-            d_idx = subsectionData.D_idx(gID); 
-            
-            try
-                lon_coords = [f.lon_mesh(s_idx, d_idx);     f.lon_mesh(s_idx+1, d_idx); ...
-                              f.lon_mesh(s_idx+1, d_idx+1); f.lon_mesh(s_idx, d_idx+1)];
-                          
-                lat_coords = [f.lat_mesh(s_idx, d_idx);     f.lat_mesh(s_idx+1, d_idx); ...
-                              f.lat_mesh(s_idx+1, d_idx+1); f.lat_mesh(s_idx, d_idx+1)];
-                
-                if validIdx(gID)
-                    c = get_color_local_log(logSubParticipationRate(gID), minLog, maxLog, jet);
-                    patch(lon_coords, lat_coords, c, 'EdgeColor', 'k', 'EdgeAlpha', 0.3, 'LineWidth', 0.4);
-                else
-                    patch(lon_coords, lat_coords, [0.9 0.9 0.9], 'EdgeColor', 'k', 'EdgeAlpha', 0.2, 'LineWidth', 0.4);
-                end
-            catch
-                continue;
-            end
-        end
-        % text(f.coordsWGS(1,1), f.coordsWGS(1,2), f.Name, 'FontSize', 8, 'FontWeight', 'bold', 'Color', 'k', 'Interpreter', 'none');
-    end
-    title('Total Subsection Event Participation Rates');
-    cb = colorbar; ylabel(cb, 'Participation Rate [Log_{10}(events/yr)]');
-    xlabel('Longitude (°)'); ylabel('Latitude (°)');
-    
-    if ~isempty(activeLogRates) && maxLog > minLog
-        clim([minLog maxLog]);
-    end
-end
-
-% =====================================================================
-% --- HELPER FUNCTIONS ---
-% =====================================================================
-function c = get_color_local_log(val, min_val, max_val, cmap)
-    if isnan(val) || min_val == max_val
-        c = cmap(1,:); return;
-    end
-    idx = round(1 + (size(cmap,1)-1) * (val - min_val) / (max_val - min_val));
-    idx = max(1, min(size(cmap,1), idx));
-    c = cmap(idx, :);
-end
-
-function c = get_color_from_cmap(val, minVal, maxVal, cmap)
-    if maxVal == minVal || isnan(val)
-        idx = 1;
+    ax = axes;
+    validGain = subGain(isfinite(subGain));
+    if isempty(validGain)
+        lo = 0.5; hi = 1.5;
     else
-        normVal = (val - minVal) / (maxVal - minVal);
-        normVal = max(0, min(1, normVal));
-        idx = round(normVal * (size(cmap, 1) - 1)) + 1;
+        lo = min(min(validGain), 0.9);
+        hi = max(max(validGain), 1.1);
+        if (hi - lo) < 1e-3
+            mid = 0.5 * (lo + hi);
+            lo = mid - 0.05;
+            hi = mid + 0.05;
+        end
     end
-    c = cmap(idx, :);
+    drawSubsections(ax, PX, PY, subGain(:), jet(256), [lo hi]);
+    cb = colorbar(ax);  ylabel(cb, 'Probability Gain (G)');
+    title(ax, sprintf('Subsection Probability Gain (Mw \\geq %.1f; %d-year forecast)', Mw_limit, forecastWindow));
+    xlabel(ax, 'Longitude (°)');  ylabel(ax, 'Latitude (°)');
+    geoSetMapAxes(ax, lat0);
+
+    % =====================================================================
+    % MAP 6: PARTICIPATION RATE (log10) AND ENSEMBLE CoV
+    % =====================================================================
+    hasEnsembleCoV = false;
+    subCoV = zeros(numSubsections, 1);
+    if isstruct(bestRates) && isfield(bestRates, 'matrix') && isfield(invData, 'Gsr')
+        mwMask = invData.Mw(:) >= Mw_limit;
+        subRateMatrix = (invData.Gsr(mwMask, :) > 0)' * bestRates.matrix(mwMask, :);
+        subMean = mean(subRateMatrix, 2);
+        subCoV  = std(subRateMatrix, 0, 2) ./ subMean;
+        subCoV(subMean <= 0 | ~isfinite(subCoV)) = NaN;
+        hasEnsembleCoV = true;
+    end
+
+    figure('Name', 'Subsection Participation Rate and CoV', 'Color', 'w');
+    validRate = subParticipationRate > 0;
+    logRate = nan(size(subParticipationRate));
+    logRate(validRate) = log10(subParticipationRate(validRate));
+
+    ax1 = subplot(1, 2, 1);
+    [lo, hi] = safeRange(logRate(validRate), -4, 0);
+    drawSubsections(ax1, PX, PY, logRate(:), jet(256), [lo hi]);
+    cb1 = colorbar(ax1);  ylabel(cb1, 'Log_{10}(Rate [1/yr])');
+    title(ax1, sprintf('(a) Subsection Participation Rates (Mw \\geq %.1f)', Mw_limit));
+    xlabel(ax1, 'Longitude (°)');  ylabel(ax1, 'Latitude (°)');
+    geoSetMapAxes(ax1, lat0);
+
+    ax2 = subplot(1, 2, 2);
+    covVals = nan(numSubsections, 1);
+    if hasEnsembleCoV, covVals(validRate) = subCoV(validRate); end
+    [lo, hi] = safeRange(covVals(~isnan(covVals)), 0, 1);
+    drawSubsections(ax2, PX, PY, covVals, turbo(256), [lo hi]);
+    cb2 = colorbar(ax2);  ylabel(cb2, 'CoV (\sigma / \mu)');
+    if hasEnsembleCoV
+        title(ax2, sprintf('(b) Participation-Rate CoV (Mw \\geq %.1f)', Mw_limit));
+    else
+        title(ax2, '(b) CoV (Ensemble Matrix Missing)');
+    end
+    xlabel(ax2, 'Longitude (°)');  ylabel(ax2, 'Latitude (°)');
+    geoSetMapAxes(ax2, lat0);
+
+    if hasEnsembleCoV
+        activeCoV = subCoV(validRate & ~isnan(subCoV));
+        if ~isempty(activeCoV)
+            figure('Name', 'Subsection CoV Distribution', 'Color', 'w');
+            histogram(activeCoV, 25, 'FaceColor', [0.2 0.5 0.7], 'EdgeColor', 'w', 'FaceAlpha', 0.8);
+            grid on; box on; hold on;
+            xline(median(activeCoV), 'r--', sprintf(' Median CoV: %.3f', median(activeCoV)), ...
+                  'LineWidth', 2, 'LabelVerticalAlignment', 'top', 'LabelHorizontalAlignment', 'right', ...
+                  'FontSize', 10, 'FontWeight', 'bold');
+            title('Distribution of Subsection Participation Rate CoV', 'FontSize', 11, 'FontWeight', 'bold');
+            xlabel('Coefficient of Variation (CoV = \sigma / \mu)', 'FontSize', 10, 'FontWeight', 'bold');
+            ylabel('Number of Subsections', 'FontSize', 10, 'FontWeight', 'bold');
+            xlim([0, max(max(activeCoV) * 1.1, 0.6)]);
+        end
+    end
+
+    % =====================================================================
+    % MAP 7: SUBSECTION PROBABILITIES, POISSON vs BPT (log10, shared scale)
+    % =====================================================================
+    figure('Name', 'Subsection Probabilities (Poisson vs BPT) - Log10', 'Color', 'w');
+    logP = nan(size(subPoissonProb));  v = subPoissonProb > 0 & ~isnan(subPoissonProb);  logP(v) = log10(subPoissonProb(v));
+    logB = nan(size(subBPTProb));      v = subBPTProb > 0 & ~isnan(subBPTProb);          logB(v) = log10(subBPTProb(v));
+    [lo, hi] = safeRange([logP(~isnan(logP)); logB(~isnan(logB))], -4, 0);
+
+    ax1 = subplot(1, 2, 1);
+    drawSubsections(ax1, PX, PY, logP(:), sharedCmap, [lo hi]);
+    cb1 = colorbar(ax1);  ylabel(cb1, 'Log_{10}(Probability)');
+    title(ax1, sprintf('(a) Log_{10} Poisson Prob. (%d-yr, Mw \\geq %.1f)', forecastWindow, Mw_limit));
+    xlabel(ax1, 'Longitude (°)');  ylabel(ax1, 'Latitude (°)');
+    geoSetMapAxes(ax1, lat0);
+
+    ax2 = subplot(1, 2, 2);
+    drawSubsections(ax2, PX, PY, logB(:), sharedCmap, [lo hi]);
+    cb2 = colorbar(ax2);  ylabel(cb2, 'Log_{10}(Probability)');
+    title(ax2, sprintf('(b) Log_{10} BPT Prob. (%d-yr, Mw \\geq %.1f)', forecastWindow, Mw_limit));
+    xlabel(ax2, 'Longitude (°)');  ylabel(ax2, 'Latitude (°)');
+    geoSetMapAxes(ax2, lat0);
+
+    % =====================================================================
+    % nested helper (needs the shared probability scale defined above)
+    % =====================================================================
+    function probMap(figName, probs, labelTxt, titleTxt)
+        figure('Name', figName, 'Color', 'w');
+        axp = axes;  hold(axp, 'on');
+        for k = 1:numFaults
+            fk = faultResults(k);  xk = UL(fk.coordsWGS(:,1));  yk = fk.coordsWGS(:,2);
+            if faultParticipationRate(k) > 0
+                zk = repmat(probs(k), size(xk));
+                patch(axp, [xk; NaN], [yk; NaN], [zk; NaN], 'FaceColor', 'none', ...
+                      'EdgeColor', 'flat', 'LineWidth', 3, 'CData', [zk; NaN]);
+                text(axp, xk(1), yk(1), sprintf(' %s: %.1f%%', labelTxt, probs(k) * 100), ...
+                     'FontSize', 7, 'Interpreter', 'tex');
+            else
+                plot(axp, xk, yk, ':', 'Color', [0.7 0.7 0.7], 'LineWidth', 1.5);
+            end
+        end
+        colormap(axp, sharedCmap);  clim(axp, [0 commonMaxProb]);
+        cbp = colorbar(axp);  cbp.Ticks = probTicks;
+        cbp.TickLabels = compose('%.2f', probTicks);  ylabel(cbp, 'Probability');
+        title(axp, titleTxt);
+        xlabel(axp, 'Longitude (°)');  ylabel(axp, 'Latitude (°)');
+        geoSetMapAxes(axp, lat0);
+    end
+end
+
+% =========================================================================
+% LOCAL HELPERS
+% =========================================================================
+function drawSubsections(ax, PX, PY, vals, cmap, lims)
+% Draws all subsection polygons at once (4 x N corner matrices), coloured by vals.
+% NaN values are drawn in light grey.
+    hold(ax, 'on');
+    vals = vals(:);
+    isn  = isnan(vals);
+    % Faces/Vertices form: unambiguous for any number of polygons
+    if any(isn)
+        [V, F] = quadMesh(PX(:, isn), PY(:, isn));
+        patch(ax, 'Faces', F, 'Vertices', V, 'FaceColor', [0.9 0.9 0.9], ...
+              'EdgeColor', 'k', 'EdgeAlpha', 0.2, 'LineWidth', 0.3);
+    end
+    if any(~isn)
+        [V, F] = quadMesh(PX(:, ~isn), PY(:, ~isn));
+        patch(ax, 'Faces', F, 'Vertices', V, 'FaceVertexCData', vals(~isn), ...
+              'FaceColor', 'flat', 'CDataMapping', 'scaled', ...
+              'EdgeColor', 'k', 'EdgeAlpha', 0.3, 'LineWidth', 0.4);
+    end
+    colormap(ax, cmap);
+    clim(ax, lims);
+end
+
+function [V, F] = quadMesh(X, Y)
+% X, Y: 4 x n corner coordinates -> vertices [4n x 2] and faces [n x 4]
+    n = size(X, 2);
+    V = [X(:), Y(:)];
+    F = reshape(1:4 * n, 4, n)';
+end
+
+function [lo, hi] = safeRange(v, defLo, defHi)
+% Finite, non-degenerate colour limits (clim errors if lo >= hi).
+    v = v(isfinite(v));
+    if isempty(v), lo = defLo; hi = defHi; return; end
+    lo = min(v);  hi = max(v);
+    if lo == hi
+        if lo > 0, lo = lo / 2; hi = hi * 2; else, hi = lo + 1; end
+    end
+end
+
+function c = colorFromMap(val, lo, hi, cmap)
+    t = min(max((val - lo) / (hi - lo), 0), 1);
+    c = cmap(round(t * (size(cmap, 1) - 1)) + 1, :);
 end
