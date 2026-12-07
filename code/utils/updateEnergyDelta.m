@@ -1,93 +1,70 @@
-function [deltaEnergy, newState] = updateEnergyDelta(r, deltaRate, oldRate, rates, state, invData, targets)
-% UPDATEENERGYDELTA - Computes energy change in O(1) time updating only modified rows.
-%   r         : Index of the modified rupture
-%   deltaRate : Change in rate (newRate - oldRate)
-%   oldRate   : Previous rate value rates(r)
+function [dE, upd] = updateEnergyDelta(r, deltaRate, oldRate, state, invData, targets)
+% UPDATEENERGYDELTA - Energy change for rate(r) += deltaRate.
+% Does NOT copy or modify the state: it returns dE and the new values (upd),
+% and the caller writes them into the state only if the move is accepted.
+%
+% Acceptance block in the SA loop:
+%   if dE < 0 || rand() < exp(-dE/T)
+%       localRates(idx) = oldRate + delta;
+%       state.currentSR(upd.subs) = upd.newSR;
+%       state.currentMFD(upd.bin) = upd.newM;
+%       if ~isempty(upd.pS), state.currentPaleo(upd.pS) = upd.newP; end
+%       state.S0(upd.F) = upd.S0;  state.S1(upd.F) = upd.S1;
+%       state.nAct(upd.F) = upd.nA; state.eB(upd.F) = upd.eB;
+%       state.totalEnergy = state.totalEnergy + dE;
+%   end
 
-    newState = state; % Copy current state
     newRate = oldRate + deltaRate;
-    
-    %% 1. DELTA SLIP RATE (Only for subsections involved in rupture r)
-    % Find subsections intersected by rupture r
-    subIndices = find(invData.Gsr(r, :) > 0);
-    
-    % Get old contribution to energy for these subsections
-    old_sr = state.currentSR(subIndices);
-    old_diff = zeros(size(old_sr));
-    
-    idx_b = old_sr < targets.minSR(subIndices);
-    old_diff(idx_b) = (targets.minSR(subIndices(idx_b)) - old_sr(idx_b)) ./ targets.stdSR(subIndices(idx_b));
-    idx_a = old_sr > targets.maxSR(subIndices);
-    old_diff(idx_a) = (old_sr(idx_a) - targets.maxSR(subIndices(idx_a))) ./ targets.stdSR(subIndices(idx_a));
-    
-    % Update currentSR vector for affected subsections
-    % deltaSR = Gsr(r, sub)^T * (deltaRate * Dr(r))
-    addedSR = (invData.Gsr(r, subIndices)' .* invData.Dr(r)) * deltaRate;
-    new_sr = old_sr + addedSR;
-    
-    % Calculate new contribution to energy for these subsections
-    new_diff = zeros(size(new_sr));
-    idx_b_new = new_sr < targets.minSR(subIndices);
-    new_diff(idx_b_new) = (targets.minSR(subIndices(idx_b_new)) - new_sr(idx_b_new)) ./ targets.stdSR(subIndices(idx_b_new));
-    idx_a_new = new_sr > targets.maxSR(subIndices);
-    new_diff(idx_a_new) = (new_sr(idx_a_new) - targets.maxSR(subIndices(idx_a_new))) ./ targets.stdSR(subIndices(idx_a_new));
-    
-    % Delta Energy SR = sum(new_diff^2) - sum(old_diff^2)
-    delta_energySR = sum(new_diff.^2) - sum(old_diff.^2);
-    
-    % Apply to state
-    newState.currentSR(subIndices) = new_sr;
-    newState.energySR = state.energySR + delta_energySR;
 
-    %% 2. DELTA REGIONAL MFD (Only for the magnitude bin of rupture r)
-    binIdx = targets.rupBinIdx(r);
-    delta_energyMFD = 0;
-    
-    if ~isempty(targets.mfdTarget) && binIdx > 0
-        old_bin_mfd = state.currentMFD(binIdx);
-        new_bin_mfd = old_bin_mfd + deltaRate;
-        
-        old_mfd_diff = log10(old_bin_mfd + 1e-10) - log10(targets.mfdTarget(binIdx) + 1e-10);
-        new_mfd_diff = log10(new_bin_mfd + 1e-10) - log10(targets.mfdTarget(binIdx) + 1e-10);
-        
-        delta_energyMFD = (new_mfd_diff^2 - old_mfd_diff^2) * targets.weightMFD;
-        
-        newState.currentMFD(binIdx) = new_bin_mfd;
-        newState.energyMFD = state.energyMFD + delta_energyMFD;
+    %% 1. Slip rate: only the subsections of rupture r
+    subs  = invData.rupSubs{r};
+    oldSR = state.currentSR(subs);
+    newSR = oldSR + invData.Dr(r) * deltaRate;
+    mn = targets.minSR(subs);  mx = targets.maxSR(subs);  sd = targets.stdSR(subs);
+    oldV = max(mn - oldSR, 0) + max(oldSR - mx, 0);
+    newV = max(mn - newSR, 0) + max(newSR - mx, 0);
+    dE = sum((newV ./ sd).^2) - sum((oldV ./ sd).^2);
+
+    %% 2. Regional MFD: only the bin of rupture r
+    b    = targets.rupBinIdx(r);
+    oldM = state.currentMFD(b);
+    newM = oldM + deltaRate;
+    if ~isempty(targets.mfdTarget)
+        t  = log10(targets.mfdTarget(b) + 1e-10);
+        dE = dE + targets.weightMFD * ((log10(newM + 1e-10) - t)^2 - (log10(oldM + 1e-10) - t)^2);
     end
 
-    %% 3. DELTA PALEOSEISMIC (Only for paleo sites intersected by rupture r)
-    delta_energyPaleo = 0;
+    %% 3. Paleoseismic: only the sites touched by rupture r
+    pS = [];  newP = [];
     if ~isempty(invData.Gpaleo)
-        paleoSites = find(invData.Gpaleo(r, :) > 0);
-        if ~isempty(paleoSites)
-            old_paleo = state.currentPaleo(paleoSites);
-            added_paleo = invData.Gpaleo(r, paleoSites)' * deltaRate;
-            new_paleo = old_paleo + added_paleo;
-            
-            old_p_diff = (old_paleo - targets.paleoRate(paleoSites)) ./ targets.paleoStd(paleoSites);
-            new_p_diff = (new_paleo - targets.paleoRate(paleoSites)) ./ targets.paleoStd(paleoSites);
-            
-            delta_energyPaleo = (sum(new_p_diff.^2) - sum(old_p_diff.^2)) * targets.weightPaleo;
-            
-            newState.currentPaleo(paleoSites) = new_paleo;
-            newState.energyPaleo = state.energyPaleo + delta_energyPaleo;
+        pS = invData.rupPaleoSites{r};
+        if ~isempty(pS)
+            oldP = state.currentPaleo(pS);
+            newP = oldP + invData.rupPaleoW{r} * deltaRate;
+            tp = targets.paleoRate(pS);  sp = targets.paleoStd(pS);
+            dE = dE + targets.weightPaleo * (sum(((newP - tp) ./ sp).^2) - sum(((oldP - tp) ./ sp).^2));
         end
     end
 
-    %% 4. DELTA SEGMENTATION
-    delta_energySeg = 0;
-    if ~isempty(invData.badRupIdx) && ismember(r, invData.badRupIdx)
-        delta_energySeg = deltaRate * targets.weightSeg;
-        newState.energySeg = state.energySeg + delta_energySeg;
+    %% 4. Local MFD: ALL faults touched by rupture r, same energy as init
+    F = zeros(0, 1);  S0 = [];  S1 = [];  nA = [];  eB = [];
+    if targets.useLocalMFD
+        F  = invData.rupFaults{r};
+        S0 = state.S0(F) + deltaRate;
+        S1 = state.S1(F) + deltaRate * invData.Mw(r);
+        nA = state.nAct(F) + double(newRate > invData.rateThr) - double(oldRate > invData.rateThr);
+        eB = localBEnergy(S0, S1, nA, invData.faultMmin(F), targets.faultB(F), invData.dM);
+        dE = dE + targets.weightLocalMFD * sum(eB - state.eB(F));
     end
 
-    %% 5. DELTA L2 REGULARIZATION
-    % d/dx (x^2) -> (x + dx)^2 - x^2 = 2*x*dx + dx^2
-    delta_energyL2 = targets.weightL2 * (2 * oldRate * deltaRate + deltaRate^2);
-    newState.energyL2 = state.energyL2 + delta_energyL2;
+    %% 5. Segmentation
+    if invData.isBad(r)
+        dE = dE + targets.weightSeg * deltaRate;
+    end
 
-    %% TOTAL DELTA ENERGY
-    deltaEnergy = delta_energySR + delta_energyMFD + delta_energyPaleo + delta_energySeg + delta_energyL2;
-    newState.totalEnergy = state.totalEnergy + deltaEnergy;
+    %% 6. L2
+    dE = dE + targets.weightL2 * (newRate^2 - oldRate^2);
+
+    upd = struct('subs', subs, 'newSR', newSR, 'bin', b, 'newM', newM, ...
+                 'pS', pS, 'newP', newP, 'F', F, 'S0', S0, 'S1', S1, 'nA', nA, 'eB', eB);
 end
