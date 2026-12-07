@@ -1,44 +1,37 @@
 function plotCentroids3D(faultResults, subsectionData)
-% PLOTCENTROIDS3D - Plots 3D centroids and surface fault traces
+% PLOTCENTROIDS3D - 3D view in Longitude / Latitude / Depth: surface traces and subsection centroids.
 %
-% Inputs:
-%    faultResults   - Struct with original traces (coordsWGS)
-%    subsectionData - Table with X_km, Y_km, Z_km
+% The previous version converted the traces with deg2utm while X_km/Y_km are in the model frame,
+% so traces and centroids were in different systems. Now everything is geographic:
+%   x = longitude (unwrapped around the model origin), y = latitude, z = -depth (km),
+% with true scale (1 deg of latitude = 111.19 km) and latitude-corrected longitude.
+
+    mo   = geoGetModelOrigin(faultResults, subsectionData);
+    lat0 = mo(1);
+    UL   = @(lon) geoUnwrapLon(lon, mo(2));
 
     figure('Name', '3D Fault System', 'Color', 'w');
-    hold on;
+    ax = axes;  hold(ax, 'on');
 
-    % 1. Plot Surface Traces (Blue lines at Z = 0)
-    % Since the table uses UTM km, we must convert WGS84 traces to UTM km
-    for nf = 1:length(faultResults)
+    % 1. Surface traces (Z = 0)
+    for nf = 1:numel(faultResults)
         f = faultResults(nf);
-        
-        % Convert WGS84 to UTM (meters)
-        [E, N, ~] = deg2utm(f.coordsWGS(:,2), f.coordsWGS(:,1));
-        
-        % Plot in Km at Z=0
-        plot3(E/1000, N/1000, zeros(size(E)), 'b-', 'LineWidth', 1.5);
+        plot3(ax, UL(f.coordsWGS(:,1)), f.coordsWGS(:,2), zeros(size(f.coordsWGS(:,1))), ...
+              'b-', 'LineWidth', 1.5);
     end
 
-    % 2. Plot Subsections Centroids
-    % Using scatter3: X, Y, -Z (depth)
-    % Color is mapped to depth (Z_km)
-    s1 = scatter3(subsectionData.X_km, subsectionData.Y_km, -subsectionData.Z_km, ...
-                  25, subsectionData.Z_km, 'filled', 'MarkerEdgeColor', 'k');
+    % 2. Subsection centroids (mean of the 4 corners, longitudes unwrapped first)
+    lonC = mean(UL([subsectionData.Lon1, subsectionData.Lon2, subsectionData.Lon3, subsectionData.Lon4]), 2);
+    latC = mean([subsectionData.Lat1, subsectionData.Lat2, subsectionData.Lat3, subsectionData.Lat4], 2);
+    scatter3(ax, lonC, latC, -subsectionData.Z_km, 25, subsectionData.Z_km, 'filled', 'MarkerEdgeColor', 'k');
 
     % 3. Formatting
-    colorbar;
-    ylabel(colorbar, 'Depth (km)');
-    colormap(flipud(hot)); % Hot colors for deeper sections
-    
-    xlabel('Easting (km)');
-    ylabel('Northing (km)');
-    zlabel('Depth (km)');
-    title('3D View: Fault Surface Traces & Subsection Centroids');
-    
-    axis equal;
-    grid on;
-    view(3); % Standard 3D perspective view
-    
-    hold off;
+    colormap(ax, flipud(hot(256)));
+    cb = colorbar(ax);  ylabel(cb, 'Depth (km)');
+    xlabel(ax, 'Longitude (°)');  ylabel(ax, 'Latitude (°)');  zlabel(ax, 'Depth (km)');
+    title(ax, '3D View: Fault Surface Traces & Subsection Centroids');
+    geoSetMapAxes(ax, lat0);                                    % grid, box, wrapped longitude ticks
+    daspect(ax, [1 / cosd(min(abs(lat0), 80)), 1, geoEarthRadiusKm() * pi / 180]);   % true scale: z in km
+    view(ax, 3);
+    hold(ax, 'off');
 end
