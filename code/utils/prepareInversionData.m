@@ -41,14 +41,14 @@ if ~isempty(paleoActiveIdx)
         coeff_a = [-14.47; -13.50; -10.75; -28.56];
         coeff_b = [  2.177;   2.159;   1.427;   4.436];
         
-        switch upper(params.faultMechanism)
-            case 'N'
+        switch upper(strtrim(params.faultMechanism))
+            case 'NORMAL'
                 kinIdx = 2; % Normal faulting relations
-            case 'R'
+            case 'REVERSE'
                 kinIdx = 3; % Reverse / Thrust relations
-            case 'SS'
+            case 'STRIKE-SLIP'
                 kinIdx = 4; % Strike-Slip relations
-            case 'SUB'
+            case 'SUBDUCTION'
                 kinIdx = 1; % Subduction Zones (Uses ALL coefficients)
             otherwise
                 kinIdx = 1; % Crustal ensemble / All (Uses ALL coefficients)
@@ -72,18 +72,7 @@ else
     invData.Gpaleo = [];
 end
 
-% --- 4. Local MFD Indices (Grouping by Fault Name) ---
-% For each fault in subsectionData, find all ruptures that involve it
-allFaultNames = unique(GSD.FaultName);
-invData.faultRuptureIndices = cell(numel(allFaultNames), 1);
-for f = 1:numel(allFaultNames)
-    % Find ruptures that contain at least one subsection of this fault
-    % Optimization: use the pre-built Gsr matrix
-    subIdxOfFault = find(strcmpi(GSD.FaultName, allFaultNames{f}));
-    invData.faultRuptureIndices{f} = find(any(Gsr(:, subIdxOfFault), 2));
-end
-
-% --- 5. Segmentation: Identify "Bad" Ruptures ---
+% --- 4. Segmentation: Identify "Bad" Ruptures ---
 invData.badRupIdx = [];
 if isfield(constraints, 'segmentationPairs') && ~isempty(constraints.segmentationPairs)
     isBad = false(numRuptures, 1);
@@ -125,6 +114,7 @@ invData.Dr = Dr;
 invData.Mw = All_Rupture_Candidates.Mw;
 invData.Mo = Mo;
 invData.subLengths = GSD.Length_km;
+invData = addInversionAuxData(invData, GSD, params);
 
 numPaleo = 0;
     if isfield(invData, 'Gpaleo') && ~isempty(invData.Gpaleo)
